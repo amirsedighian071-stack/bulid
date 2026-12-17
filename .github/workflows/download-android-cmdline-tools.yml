@@ -1,0 +1,172 @@
+name: Download Android Command-Line Tools 12.0 (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  FILE_NAME: commandlinetools-win-11076708_latest.zip
+  DOWNLOAD_URL: https://dl.google.com/android/repository/commandlinetools-win-11076708_latest.zip
+  EXPECTED_SHA1: 3d2917302740f476999a091bc5558837c7a863c5
+  ARTIFACT_NAME: Android-Command-Line-Tools-12.0-Windows
+
+jobs:
+  download-and-upload:
+    name: Download, verify, and upload ZIP
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download Android SDK Command-Line Tools 12.0
+        id: download
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          $url = $env:DOWNLOAD_URL
+          $fileName = $env:FILE_NAME
+          $finalPath = Join-Path $env:RUNNER_TEMP $fileName
+          $partPath = "$finalPath.part"
+          $headersPath = "$finalPath.headers"
+
+          Remove-Item -LiteralPath $finalPath, $partPath, $headersPath -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Downloading $fileName from $url ..."
+
+          $curlArgs = @(
+            '--fail'
+            '--location'
+            '--silent'
+            '--show-error'
+            '--proto', '=https'
+            '--tlsv1.2'
+            '--retry', '3'
+            '--retry-delay', '5'
+            '--connect-timeout', '30'
+            '--max-time', '600'
+            '--dump-header', $headersPath
+            '--write-out', '%{http_code}|%{size_download}'
+            '--output', $partPath
+            $url
+          )
+
+          $curlMeta = & curl.exe @curlArgs
+          $curlExit = $LASTEXITCODE
+
+          if ($curlExit -ne 0) {
+            Remove-Item -LiteralPath $partPath, $headersPath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::Download failed (curl exit code: $curlExit)."
+            exit 1
+          }
+
+          $metaParts = @(($curlMeta | Out-String).Trim().Split('|'))
+          $httpCode = if ($metaParts.Count -ge 1) { $metaParts[0] } else { '' }
+          $reportedSize = if ($metaParts.Count -ge 2) { $metaParts[1] } else { '' }
+
+          if ($httpCode -ne '200') {
+            Remove-Item -LiteralPath $partPath, $headersPath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::Unexpected HTTP status code: $httpCode."
+            exit 1
+          }
+
+          if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) {
+            Remove-Item -LiteralPath $headersPath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::Downloaded file is missing at $partPath."
+            exit 1
+          }
+
+          $fileSize = (Get-Item -LiteralPath $partPath).Length
+          if ($fileSize -le 0) {
+            Remove-Item -LiteralPath $partPath, $headersPath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::Downloaded file is empty (0 bytes)."
+            exit 1
+          }
+
+          if ($reportedSize -match '^\d+$' -and [int64]$reportedSize -ne $fileSize) {
+            Remove-Item -LiteralPath $partPath, $headersPath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::Download size mismatch (reported: $reportedSize bytes, on disk: $fileSize bytes)."
+            exit 1
+          }
+
+          # Verify against the final HTTP response Content-Length header when provided.
+          if (Test-Path -LiteralPath $headersPath -PathType Leaf) {
+            $rawHeaders = Get-Content -LiteralPath $headersPath -Raw
+            if (-not [string]::IsNullOrWhiteSpace($rawHeaders)) {
+              $headerBlocks = @($rawHeaders -split '(?:\r?\n){2,}' | Where-Object { $_ -match '^HTTP/' })
+              if ($headerBlocks.Count -gt 0) {
+                $finalHeaders = $headerBlocks[-1]
+                if ($finalHeaders -match '(?im)^Content-Length:\s*(\d+)\s*$') {
+                  $expectedLength = [int64]$Matches[1]
+                  if ($expectedLength -gt 0 -and $expectedLength -ne $fileSize) {
+                    Remove-Item -LiteralPath $partPath, $headersPath -Force -ErrorAction SilentlyContinue
+                    Write-Host "::error::Incomplete download (Content-Length: $expectedLength bytes, downloaded: $fileSize bytes)."
+                    exit 1
+                  }
+                }
+              }
+            }
+          }
+
+          Remove-Item -LiteralPath $headersPath -Force -ErrorAction SilentlyContinue
+          Move-Item -LiteralPath $partPath -Destination $finalPath -Force
+
+          Write-Host "Download completed: $fileSize bytes ($([math]::Round($fileSize / 1MB, 2)) MiB)."
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "file_path=$finalPath" -Encoding utf8
+
+      - name: Verify SHA-1 checksum and ZIP archive integrity
+        shell: pwsh
+        env:
+          FILE_PATH: ${{ steps.download.outputs.file_path }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          $filePath = $env:FILE_PATH
+          $expectedSha1 = $env:EXPECTED_SHA1.Trim().ToLowerInvariant()
+
+          if ([string]::IsNullOrWhiteSpace($filePath) -or -not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
+            Write-Host "::error::Downloaded file not found for verification."
+            exit 1
+          }
+
+          $actualSha1 = (Get-FileHash -LiteralPath $filePath -Algorithm SHA1).Hash.ToLowerInvariant()
+          Write-Host "Expected SHA-1: $expectedSha1"
+          Write-Host "Actual SHA-1:   $actualSha1"
+
+          if ($actualSha1 -ne $expectedSha1) {
+            Remove-Item -LiteralPath $filePath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::SHA-1 checksum mismatch. Expected $expectedSha1, got $actualSha1."
+            exit 1
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = $null
+          try {
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($filePath)
+            $entryCount = $zip.Entries.Count
+            if ($entryCount -le 0) {
+              throw 'ZIP archive contains no entries.'
+            }
+            Write-Host "SHA-1 checksum matched and ZIP archive is valid ($entryCount entries)."
+          } catch {
+            if ($null -ne $zip) {
+              $zip.Dispose()
+              $zip = $null
+            }
+            Remove-Item -LiteralPath $filePath -Force -ErrorAction SilentlyContinue
+            Write-Host "::error::Invalid or corrupted ZIP archive: $($_.Exception.Message)"
+            exit 1
+          } finally {
+            if ($null -ne $zip) {
+              $zip.Dispose()
+            }
+          }
+
+      - name: Upload verified ZIP as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ steps.download.outputs.file_path }}
+          if-no-files-found: error
+          compression-level: 0
